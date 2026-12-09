@@ -1,0 +1,100 @@
+# Build and test commons-io 2.4 the way its release was built: Maven 3 driving
+# the commons-parent "java-1.6" profile, which forks javac and the surefire JVM
+# from JAVA_1_6_HOME (the release jar's manifest records Build-Jdk 1.6.0_31).
+# Upstream has no GitHub Actions CI; this workflow was authored for the sealed build.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MAVEN_VERSION: 3.3.9
+    steps:
+      - uses: actions/checkout@v4
+
+      # setup-java no longer serves JDK 6; Azul's CDN still hosts the last Zulu 6 build.
+      - name: Cache JDK 6
+        id: jdk6-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zulu6
+          key: zulu6.22.0.3-jdk6.0.119-linux_x64
+      - name: Install JDK 6
+        if: steps.jdk6-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/zulu6
+          curl -fsSL https://cdn.azul.com/zulu/bin/zulu6.22.0.3-jdk6.0.119-linux_x64.tar.gz | tar -xz -C ~/zulu6 --strip-components=1
+
+      - name: Set up JDK 8 (runs Maven)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" | tar -xz -C ~
+
+      - name: Show toolchain
+        run: |
+          echo "JAVA_1_6_HOME=$HOME/zulu6" >> "$GITHUB_ENV"
+          ~/apache-maven-${MAVEN_VERSION}/bin/mvn -v
+          "$HOME/zulu6/bin/java" -version
+
+      - name: Build and test
+        run: |
+          MVN=~/apache-maven-${MAVEN_VERSION}/bin/mvn
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            $MVN -B -V -Pjava-1.6 clean package jar:test-jar -Dtest="${{ inputs.test-filter }}" -DfailIfNoTests=false
+          else
+            $MVN -B -V -Pjava-1.6 clean package jar:test-jar
+          fi
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          tot = fail = err = skip = 0
+          skipped = []
+          for f in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              r = ET.parse(f).getroot()
+              tot += int(r.get("tests", 0)); fail += int(r.get("failures", 0))
+              err += int(r.get("errors", 0)); skip += int(r.get("skipped", 0))
+              for tc in r.iter("testcase"):
+                  s = tc.find("skipped")
+                  if s is not None:
+                      skipped.append("%s.%s: %s" % (tc.get("classname"), tc.get("name"), s.get("message") or "@Ignore/assumption (no message)"))
+          print("SUREFIRE SUMMARY: tests=%d passed=%d failures=%d errors=%d skipped=%d" % (tot, tot - fail - err - skip, fail, err, skip))
+          for line in skipped:
+              print("SKIPPED " + line)
+          if not skipped:
+              print("No tests were skipped.")
+          EOF
+
+      - name: Upload jars
+        uses: actions/upload-artifact@v4
+        with:
+          name: commons-io-jars
+          path: |
+            target/commons-io-2.4.jar
+            target/commons-io-2.4-tests.jar
+          if-no-files-found: error
